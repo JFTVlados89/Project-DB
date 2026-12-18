@@ -1,169 +1,314 @@
-CREATE OR REPLACE FUNCTION fn_calculate_product_risk(
-    p_product_sk BIGINT,
-    p_discount   SMALLINT DEFAULT 0
+-- Этап 4. Выполнять от владельца схемы после первичной загрузки CSV.
+-- Установка атомарна. Повторный запуск сохраняет журнал и не дублирует триггеры.
+BEGIN;
+
+-- 1. Риск товара. Аргумент product_sk соответствует внутреннему ключу каталога.
+-- Скидку можно моделировать в диапазоне 0..100. Лимит продажи проверяется отдельно.
+CREATE OR REPLACE FUNCTION public.fn_calculate_product_risk(
+    p_product_sk bigint,
+    p_discount smallint DEFAULT 0
 )
-RETURNS VARCHAR(20)
+RETURNS varchar(20)
 LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-    v_price       NUMERIC(10, 2);
-    v_return_rate NUMERIC(5, 2);
-    v_final_price NUMERIC(10, 2);
+    v_price numeric(10, 2);
+    v_return_rate numeric(5, 2);
+    v_discount smallint := COALESCE(p_discount, 0);
+    v_final_price numeric(10, 2);
 BEGIN
-    SELECT price, return_rate
-      INTO v_price, v_return_rate
-      FROM product
-     WHERE product_sk = p_product_sk;
+    IF v_discount NOT BETWEEN 0 AND 100 THEN
+        RAISE EXCEPTION 'Скидка должна быть от 0 до 100 процентов'
+            USING ERRCODE = '22023';
+    END IF;
+
+    SELECT price, return_rate INTO v_price, v_return_rate
+    FROM public.product
+    WHERE product_sk = p_product_sk;
 
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'Товар с product_sk = % не найден в каталоге', p_product_sk;
+        RAISE EXCEPTION 'Товар с product_sk = % не найден', p_product_sk
+            USING ERRCODE = 'P0002';
     END IF;
 
-    v_final_price := v_price * (1 - COALESCE(p_discount, 0) / 100.0);
-
-    IF v_return_rate >= 25.00
-       OR (p_discount >= 50 AND v_return_rate >= 15.00)
-       OR v_final_price < 10.00 THEN
+    v_final_price := v_price * (1 - v_discount * 0.01);
+    IF v_return_rate >= 25 OR (v_discount >= 50 AND v_return_rate >= 15)
+       OR v_final_price < 10 THEN
         RETURN 'HIGH_RISK';
-    ELSIF v_return_rate >= 10.00 OR p_discount >= 30 THEN
+    ELSIF v_return_rate >= 10 OR v_discount >= 30 THEN
         RETURN 'MEDIUM_RISK';
-    ELSE
-        RETURN 'LOW_RISK';
     END IF;
+    RETURN 'LOW_RISK';
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION fn_validate_sales_record()
-RETURNS TRIGGER
+-- Целочисленные литералы PostgreSQL имеют тип integer. Сохраняем также
+-- исходную сигнатуру для вызовов со столбцом sales_record.discount (smallint).
+CREATE OR REPLACE FUNCTION public.fn_calculate_product_risk(
+    p_product_sk bigint, p_discount integer
+)
+RETURNS varchar(20)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT public.fn_calculate_product_risk(p_product_sk, p_discount::smallint);
+$$;
+
+-- 2. Проверка продажи. Оператору не нужны прямые права на product.
+-- Функция проверяет наличие под блокировкой, списание товара в неё не входит.
+CREATE OR REPLACE FUNCTION public.fn_validate_sales_record()
+RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-    v_stock_level  SMALLINT;
-    v_product_name VARCHAR(50);
+    v_stock_level smallint;
+    v_actor name := COALESCE(NULLIF(current_setting('role'), 'none'), session_user);
+    v_limit smallint := 70;
 BEGIN
-    IF NEW.discount > 70 THEN
-        RAISE EXCEPTION 'Операция отклонена: скидка % %% превышает максимально допустимый порог 70%%',
-            NEW.discount
-            USING ERRCODE = 'P0001';
+    IF TG_RELID <> 'public.sales_record'::regclass THEN
+        RAISE EXCEPTION 'Проверка применима только к sales_record';
     END IF;
 
-    IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND NEW.product_sk <> OLD.product_sk) THEN
-        SELECT stock_level, product_name
-          INTO v_stock_level, v_product_name
-          FROM product
-         WHERE product_sk = NEW.product_sk
-           FOR UPDATE;
-
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'Операция отклонена: товар с product_sk = % не существует',
-                NEW.product_sk
-                USING ERRCODE = 'P0001';
-        END IF;
-
-        IF v_stock_level <= 0 THEN
-            RAISE EXCEPTION 'Операция отклонена: товар "%" (product_sk = %) отсутствует на складе (stock_level = 0)',
-                v_product_name, NEW.product_sk
-                USING ERRCODE = 'P0001';
-        END IF;
+    -- При SET ROLE берём активную роль. В обычном сеансе берём логин.
+    IF v_actor = 'sales_operator'
+       OR EXISTS (
+           SELECT 1 FROM pg_roles
+           WHERE rolname = v_actor AND NOT rolsuper
+             AND pg_has_role(oid, to_regrole('sales_operator'), 'USAGE')
+       ) THEN
+        v_limit := 30;
+    END IF;
+    IF NEW.discount > v_limit THEN
+        RAISE EXCEPTION 'Скидка % %% превышает допустимый предел % %%',
+            NEW.discount, v_limit USING ERRCODE = 'P0001';
     END IF;
 
+    SELECT stock_level INTO v_stock_level
+    FROM public.product
+    WHERE product_sk = NEW.product_sk
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Товар с product_sk = % не существует', NEW.product_sk
+            USING ERRCODE = '23503';
+    END IF;
+    IF v_stock_level <= 0 THEN
+        RAISE EXCEPTION 'Продажа отклонена. Для товара % остаток равен нулю',
+            NEW.product_sk USING ERRCODE = 'P0001';
+    END IF;
     RETURN NEW;
 END;
 $$;
 
-DROP TRIGGER IF EXISTS trg_validate_sales_record ON sales_record;
-CREATE TRIGGER trg_validate_sales_record
-    BEFORE INSERT OR UPDATE ON sales_record
-    FOR EACH ROW
-    EXECUTE FUNCTION fn_validate_sales_record();
+REVOKE EXECUTE ON FUNCTION public.fn_validate_sales_record() FROM PUBLIC;
 
+CREATE OR REPLACE TRIGGER trg_validate_sales_record
+    BEFORE INSERT OR UPDATE ON public.sales_record
+    FOR EACH ROW EXECUTE FUNCTION public.fn_validate_sales_record();
 
-CREATE TABLE IF NOT EXISTS audit_log (
-    audit_id   BIGINT      GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-    table_name VARCHAR(63) NOT NULL,
-    operation  VARCHAR(10) NOT NULL CHECK (operation IN ('INSERT', 'UPDATE', 'DELETE')),
-    record_pk  TEXT,
-    changed_by NAME        NOT NULL DEFAULT current_user,
-    changed_at TIMESTAMP   NOT NULL DEFAULT now(),
-    old_data   JSONB,
-    new_data   JSONB
+-- 3. Журнал изменений. Для старой схемы из архива сохраняем строки и audit_id.
+CREATE TABLE IF NOT EXISTS public.audit_log (
+    audit_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    table_name varchar(63) NOT NULL,
+    record_id text NOT NULL,
+    operation_type varchar(10) NOT NULL
+        CHECK (operation_type IN ('INSERT', 'UPDATE', 'DELETE')),
+    changed_by name NOT NULL DEFAULT current_user,
+    changed_at timestamp NOT NULL DEFAULT now(),
+    old_value jsonb,
+    new_value jsonb
 );
 
-CREATE INDEX IF NOT EXISTS idx_audit_log_table_time ON audit_log (table_name, changed_at DESC);
-
-CREATE OR REPLACE FUNCTION fn_audit_log()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-SECURITY DEFINER
-AS $$
-DECLARE
-    v_old_json  JSONB;
-    v_new_json  JSONB;
-    v_record_pk TEXT;
+DO $$
 BEGIN
-    v_old_json := CASE WHEN TG_OP IN ('UPDATE', 'DELETE') THEN to_jsonb(OLD) ELSE NULL END;
-    v_new_json := CASE WHEN TG_OP IN ('INSERT', 'UPDATE') THEN to_jsonb(NEW) ELSE NULL END;
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'public.audit_log'::regclass
+          AND attname = 'record_pk' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE public.audit_log RENAME COLUMN operation TO operation_type;
+        ALTER TABLE public.audit_log RENAME COLUMN record_pk TO record_id;
+        ALTER TABLE public.audit_log RENAME COLUMN old_data TO old_value;
+        ALTER TABLE public.audit_log RENAME COLUMN new_data TO new_value;
 
-    v_record_pk := COALESCE(
-        v_new_json->>'product_sk',
-        v_old_json->>'product_sk',
-        v_new_json->>'sale_id',
-        v_old_json->>'sale_id'
-    );
-
-    INSERT INTO audit_log (table_name, operation, record_pk, changed_by, changed_at, old_data, new_data)
-    VALUES (TG_TABLE_NAME, TG_OP, v_record_pk, current_user, now(), v_old_json, v_new_json);
-
-    RETURN COALESCE(NEW, OLD);
+        -- В старой версии ключ продажи подменялся ключом товара.
+        -- Восстанавливаем только подтверждённые снимками ID, сохраняя сами снимки.
+        UPDATE public.audit_log
+        SET record_id = COALESCE(new_value ->> 'sale_id', old_value ->> 'sale_id')
+        WHERE table_name = 'sales_record'
+          AND COALESCE(new_value ->> 'sale_id', old_value ->> 'sale_id') IS NOT NULL
+          AND record_id IS DISTINCT FROM COALESCE(new_value ->> 'sale_id', old_value ->> 'sale_id');
+    END IF;
 END;
 $$;
 
-DROP TRIGGER IF EXISTS trg_audit_product ON product;
-CREATE TRIGGER trg_audit_product
-    AFTER INSERT OR UPDATE OR DELETE ON product
-    FOR EACH ROW
-    EXECUTE FUNCTION fn_audit_log();
+CREATE INDEX IF NOT EXISTS idx_audit_log_table_time
+    ON public.audit_log (table_name, changed_at DESC);
 
-DROP TRIGGER IF EXISTS trg_audit_sales_record ON sales_record;
-CREATE TRIGGER trg_audit_sales_record
-    AFTER INSERT OR UPDATE OR DELETE ON sales_record
-    FOR EACH ROW
-    EXECUTE FUNCTION fn_audit_log();
+REVOKE ALL ON public.audit_log FROM PUBLIC;
 
-CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+-- SECURITY DEFINER разрешает запись из триггера при закрытом доступе к журналу.
+-- TG_ARGV[0] задаёт первичный ключ именно той таблицы, на которой стоит триггер.
+CREATE OR REPLACE FUNCTION public.fn_audit_log()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_actor name := COALESCE(NULLIF(current_setting('role'), 'none'), session_user);
+    v_old jsonb;
+    v_new jsonb;
+    v_id text;
+BEGIN
+    IF TG_TABLE_SCHEMA <> 'public' OR TG_NARGS <> 1 THEN
+        RAISE EXCEPTION 'Неверная настройка триггера аудита';
+    END IF;
+    IF TG_OP IN ('UPDATE', 'DELETE') THEN
+        v_old := to_jsonb(OLD);
+    END IF;
+    IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        v_new := to_jsonb(NEW);
+    END IF;
+    v_id := COALESCE(v_new, v_old) ->> TG_ARGV[0];
+    IF v_id IS NULL THEN
+        RAISE EXCEPTION 'В таблице % отсутствует ключ %', TG_TABLE_NAME, TG_ARGV[0];
+    END IF;
 
+    INSERT INTO public.audit_log (
+        table_name, record_id, operation_type, changed_by, old_value, new_value
+    )
+    VALUES (TG_TABLE_NAME, v_id, TG_OP, v_actor, v_old, v_new);
+    RETURN NULL;
+END;
+$$;
 
-SELECT
-    calls                                      AS calls_count,
-    round(total_exec_time::numeric, 2)         AS total_exec_time_ms,
-    round(mean_exec_time::numeric, 2)          AS mean_exec_time_ms,
-    rows                                       AS rows_processed,
-    shared_blks_hit                            AS shared_blks_hit,
-    shared_blks_read                           AS shared_blks_read,
-    left(query, 120)                           AS query_preview
-FROM pg_stat_statements
-WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-ORDER BY total_exec_time DESC
+REVOKE EXECUTE ON FUNCTION public.fn_audit_log() FROM PUBLIC;
+
+-- Карточки товаров и продажи содержат цены, остатки, скидки и ссылки на клиентов.
+CREATE OR REPLACE TRIGGER trg_audit_product
+    AFTER INSERT OR UPDATE OR DELETE ON public.product
+    FOR EACH ROW EXECUTE FUNCTION public.fn_audit_log('product_sk');
+
+CREATE OR REPLACE TRIGGER trg_audit_sales_record
+    AFTER INSERT OR UPDATE OR DELETE ON public.sales_record
+    FOR EACH ROW EXECUTE FUNCTION public.fn_audit_log('sale_id');
+
+-- Дополнительные справочники по разделу 3.2 матрицы доступа.
+-- Аудит позволяет отследить смену поставщика и изменения клиентских признаков.
+CREATE OR REPLACE TRIGGER trg_audit_supplier
+    AFTER INSERT OR UPDATE OR DELETE ON public.supplier
+    FOR EACH ROW EXECUTE FUNCTION public.fn_audit_log('supplier_id');
+
+CREATE OR REPLACE TRIGGER trg_audit_location
+    AFTER INSERT OR UPDATE OR DELETE ON public.location
+    FOR EACH ROW EXECUTE FUNCTION public.fn_audit_log('location_id');
+
+CREATE OR REPLACE TRIGGER trg_audit_age_group
+    AFTER INSERT OR UPDATE OR DELETE ON public.age_group
+    FOR EACH ROW EXECUTE FUNCTION public.fn_audit_log('age_group_id');
+
+CREATE OR REPLACE TRIGGER trg_audit_gender
+    AFTER INSERT OR UPDATE OR DELETE ON public.gender
+    FOR EACH ROW EXECUTE FUNCTION public.fn_audit_log('gender_id');
+
+-- Защита уже записанных событий от правок и очистки журнала.
+CREATE OR REPLACE FUNCTION public.fn_protect_audit_log()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'Операция % запрещена для журнала audit_log', TG_OP
+        USING ERRCODE = '42501';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER trg_protect_audit_log
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON public.audit_log
+    FOR EACH STATEMENT EXECUTE FUNCTION public.fn_protect_audit_log();
+
+COMMIT;
+
+-- 4. Диагностика. В Docker Compose pg_stat_statements загружается при старте.
+-- Если модуль недоступен, статистика таблиц и индексов остаётся рабочей.
+BEGIN;
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Не удалось включить pg_stat_statements: %', SQLERRM;
+END;
+$$;
+
+-- Снимок для двух рейтингов за один интервал с момента сброса статистики.
+CREATE TEMP TABLE query_stats_snapshot (
+    query_id bigint,
+    calls_count bigint,
+    total_exec_time_ms double precision,
+    mean_exec_time_ms double precision,
+    rows_processed bigint,
+    shared_blks_hit bigint,
+    shared_blks_read bigint,
+    query_preview text
+) ON COMMIT DROP;
+
+DO $$
+BEGIN
+    INSERT INTO pg_temp.query_stats_snapshot
+    SELECT queryid, calls, total_exec_time, mean_exec_time, rows,
+           shared_blks_hit, shared_blks_read, LEFT(query, 160)
+    FROM public.pg_stat_statements
+    WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database());
+EXCEPTION
+    WHEN undefined_table OR object_not_in_prerequisite_state OR insufficient_privilege THEN
+        RAISE NOTICE 'Статистика запросов недоступна: %', SQLERRM;
+END;
+$$;
+
+-- Самые частые запросы.
+SELECT * FROM pg_temp.query_stats_snapshot
+ORDER BY calls_count DESC, total_exec_time_ms DESC
 LIMIT 10;
 
+-- Запросы с наибольшим суммарным временем выполнения.
+SELECT * FROM pg_temp.query_stats_snapshot
+ORDER BY total_exec_time_ms DESC, calls_count DESC
+LIMIT 10;
 
+-- Чтение таблиц, число строк и место на диске вместе с индексами.
 SELECT
-    relname                                                AS table_name,
-    seq_scan                                               AS seq_scans,
-    seq_tup_read                                           AS seq_rows_read,
-    idx_scan                                               AS idx_scans,
-    idx_tup_fetch                                          AS idx_rows_fetched,
-    n_live_tup                                             AS live_rows,
-    pg_size_pretty(pg_total_relation_size(relid))          AS total_disk_size
+    relname AS table_name,
+    seq_scan AS seq_scans,
+    seq_tup_read AS seq_rows_read,
+    idx_scan AS idx_scans,
+    idx_tup_fetch AS idx_rows_fetched,
+    n_live_tup AS live_rows,
+    pg_size_pretty(pg_table_size(relid)) AS table_size,
+    pg_size_pretty(pg_indexes_size(relid)) AS indexes_size,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_disk_size
 FROM pg_stat_user_tables
+WHERE schemaname = 'public'
 ORDER BY pg_total_relation_size(relid) DESC;
 
-
+-- Частота использования и размер каждого индекса.
 SELECT
-    relname                                                AS table_name,
-    indexrelname                                           AS index_name,
-    idx_scan                                               AS index_scans,
-    idx_tup_read                                           AS index_rows_read,
-    pg_size_pretty(pg_relation_size(indexrelid))           AS index_size
+    relname AS table_name,
+    indexrelname AS index_name,
+    idx_scan AS index_scans,
+    idx_tup_read AS index_rows_read,
+    idx_tup_fetch AS rows_fetched,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size
 FROM pg_stat_user_indexes
+WHERE schemaname = 'public'
 ORDER BY idx_scan DESC, pg_relation_size(indexrelid) DESC;
+
+COMMIT;
+
+-- Для демонстрации после тестовых изменений:
+-- SELECT audit_id, table_name, record_id, operation_type, changed_by,
+--        changed_at, old_value, new_value
+-- FROM public.audit_log ORDER BY audit_id DESC LIMIT 10;

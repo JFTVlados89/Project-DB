@@ -1,5 +1,13 @@
 BEGIN;
 
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Не удалось включить pg_stat_statements: %', SQLERRM;
+END;
+$$;
+
 -- 1. СПРАВОЧНИКИ
 -- 1.1. Категория товара
 CREATE TABLE category (
@@ -88,5 +96,15 @@ CREATE INDEX idx_sales_location          ON sales_record (location_id);
 CREATE INDEX idx_sales_age_group         ON sales_record (age_group_id);
 CREATE INDEX idx_sales_gender            ON sales_record (gender_id);
 CREATE INDEX idx_sales_shipping_method   ON sales_record (shipping_method_id);
+
+CREATE INDEX IF NOT EXISTS idx_opt_revenue
+    ON public.sales_record USING btree (product_sk, discount);
+
+CREATE INDEX IF NOT EXISTS idx_opt_category
+    ON public.product USING btree (category_id, product_sk)
+    INCLUDE (product_id, product_name, price);
+
+CREATE INDEX IF NOT EXISTS idx_opt_express
+    ON public.sales_record USING btree (product_sk, shipping_method_id, discount);
 
 COMMIT;
