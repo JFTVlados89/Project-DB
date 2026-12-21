@@ -24,7 +24,17 @@
   - Реализация проверки качества входящих данных (пропуски, дубликаты, дедупликация) и пакетной загрузки (`COPY`).
   - Организация аналитической выгрузки данных и витрин в `pandas DataFrame`.
 
----
+
+## Таблица замеров запросов
+
+| Запрос | Индекс | Время до (ms) | Время после (ms) | Тип сканирования до/после |
+|---|---|---:|---:|---|
+| 1. Эффективность поставщиков | `idx_opt_revenue` | 336,60 | 229,66 | Seq Scan → Seq Scan, Index Only Scan |
+| 2. Дефицит и неликвиды | `idx_opt_category` | 365,02 | 170,18 | Seq Scan, Index Scan → Seq Scan, Index Scan, Index Only Scan |
+| 3. Рейтинг товаров | `idx_opt_category` | 753,21 | 348,72 | Seq Scan → Seq Scan, Index Only Scan |
+| 4. Накопительная выручка электроники | `idx_opt_category`, `idx_opt_express` | 151,10 | 36,20 | Seq Scan, Index Scan, Bitmap Heap Scan, Bitmap Index Scan → Seq Scan, Index Only Scan |
+| 5. Логистика по регионам и способам доставки | Не использован | 394,95 | 368,75 | Seq Scan → Seq Scan |
+
 
 ## Структура репозитория
 
